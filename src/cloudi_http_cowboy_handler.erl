@@ -8,7 +8,7 @@
 %%%
 %%% MIT License
 %%%
-%%% Copyright (c) 2012-2023 Michael Truog <mjtruog at protonmail dot com>
+%%% Copyright (c) 2012-2026 Michael Truog <mjtruog at protonmail dot com>
 %%%
 %%% Permission is hereby granted, free of charge, to any person obtaining a
 %%% copy of this software and associated documentation files (the "Software"),
@@ -29,7 +29,7 @@
 %%% DEALINGS IN THE SOFTWARE.
 %%%
 %%% @author Michael Truog <mjtruog at protonmail dot com>
-%%% @copyright 2012-2023 Michael Truog
+%%% @copyright 2012-2026 Michael Truog
 %%% @version 2.0.8 {@date} {@time}
 %%%------------------------------------------------------------------------
 
@@ -713,6 +713,26 @@ header_set_if_not(Key, Value, Headers) ->
         ValueOld
     end, Value, Headers).
 
+get_query_string(text_pairs, OutputType, Req0) ->
+    try cowboy_req:parse_qs(Req0) of
+        QSVals ->
+            if
+                (OutputType =:= external) orelse
+                (OutputType =:= binary) orelse (OutputType =:= list) ->
+                    get_query_string_external(QSVals);
+                OutputType =:= internal ->
+                    % cloudi_key_value format
+                    QSVals
+            end
+    catch
+        exit:ExitReason ->
+            ?LOG_WARN("~p",
+                      [ExitReason]),
+            <<>>
+    end;
+get_query_string(raw, _, Req0) ->
+    cowboy_req:qs(Req0).
+
 get_query_string_external(QsVals) ->
     cloudi_request_info:key_value_new(QsVals, text_pairs).
 
@@ -791,26 +811,6 @@ handle(Req0,
         UseXMethodOverride =:= false ->
             MethodHTTP
     end,
-    QS = if
-        MethodHTTP =:= <<"GET">> ->
-            if
-                QueryGetFormat =:= text_pairs ->
-                    QSVals = cowboy_req:parse_qs(Req0),
-                    if
-                        (OutputType =:= external) orelse
-                        (OutputType =:= binary) orelse (OutputType =:= list) ->
-                            get_query_string_external(QSVals);
-                        OutputType =:= internal ->
-                            % cloudi_key_value format
-                            QSVals
-                    end;
-                QueryGetFormat =:= raw ->
-                    cowboy_req:qs(Req0)
-            end;
-        true ->
-            % query strings only handled for GET methods
-            undefined
-    end,
     PathRaw = cowboy_req:path(Req0),
     {ClientIpAddr, ClientPort} = Client = cowboy_req:peer(Req0),
     NameIncoming = service_name_incoming(UseClientIpPrefix,
@@ -865,7 +865,7 @@ handle(Req0,
                     % only the query string is provided as the
                     % body of a GET request passed within the Request parameter
                     % of a CloudI service request, which prevents misuse of GET
-                    QS;
+                    get_query_string(QueryGetFormat, OutputType, Req0);
                 (MethodHTTP =:= <<"HEAD">>) orelse
                 (MethodHTTP =:= <<"OPTIONS">>) orelse
                 (MethodHTTP =:= <<"TRACE">>) orelse
@@ -953,14 +953,19 @@ handle_request(Name, Headers, Body0, Req0,
     when Body0 =:= 'normal'; Body0 =:= 'application_zip' ->
     BodyOpts = #{length => LengthBodyRead,
                  timeout => TimeoutBody},
-    {_, Body1, ReqN} = cowboy_req:read_body(Req0, BodyOpts),
-    BodyN = if
-        Body0 =:= 'application_zip' ->
-            zlib:unzip(Body1);
-        Body0 =:= 'normal' ->
-            Body1
-    end,
-    handle_request(Name, Headers, BodyN, ReqN, State);
+    try cowboy_req:read_body(Req0, BodyOpts) of
+        {_, Body1, ReqN} ->
+            BodyN = if
+                Body0 =:= 'application_zip' ->
+                    zlib:unzip(Body1);
+                Body0 =:= 'normal' ->
+                    Body1
+            end,
+            handle_request(Name, Headers, BodyN, ReqN, State)
+    catch
+        exit:ExitReason ->
+            {{cowboy_error, ExitReason}, Req0, State}
+    end;
 handle_request(Name, Headers, 'multipart', ReqN,
                #cowboy_state{
                    dispatcher = Dispatcher,
@@ -1021,7 +1026,7 @@ handle_request(Name, Headers, Body, ReqN,
 handle_request_multipart(Name, Headers,
                          Destination, Self, PartHeaderOpts, PartBodyOpts,
                          MultipartId, Req0, State) ->
-    case cowboy_req:read_part(Req0, PartHeaderOpts) of
+    try cowboy_req:read_part(Req0, PartHeaderOpts) of
         {ok, HeadersPart, ReqN} ->
             handle_request_multipart([], 0, Name, Headers,
                                      HeadersPart,
@@ -1030,6 +1035,9 @@ handle_request_multipart(Name, Headers,
                                      MultipartId, ReqN, State);
         {done, ReqN} ->
             {{cowboy_error, multipart_empty}, ReqN, State}
+    catch
+        exit:ExitReason ->
+            {{cowboy_error, ExitReason}, Req0, State}
     end.
 
 handle_request_multipart(TransIdList, I, Name, Headers, HeadersPart,
@@ -1050,7 +1058,9 @@ handle_request_multipart(TransIdList, I, Name, Headers, HeadersPart,
                                      Name, Headers, HeadersPartNext,
                                      Destination, Self,
                                      PartHeaderOpts, PartBodyOpts,
-                                     MultipartId, ReqN, StateNew)
+                                     MultipartId, ReqN, StateNew);
+        {{cowboy_error, _}, _, _} = Error ->
+            Error
     end.
 
 handle_request_multipart_send(PartBodyList, I, Name, Headers0, HeadersPart,
@@ -1060,22 +1070,14 @@ handle_request_multipart_send(PartBodyList, I, Name, Headers0, HeadersPart,
                                   dispatcher = Dispatcher,
                                   timeout_async = TimeoutAsync,
                                   output_type = OutputType} = State) ->
-    case cowboy_req:read_part_body(Req0, PartBodyOpts) of
-        {ok, PartBodyChunkLast, Req1} ->
+    case handle_request_multipart_read(PartHeaderOpts, PartBodyOpts, Req0) of
+        {ok, HeadersPartNext, PartBodyChunkLast, ReqN} ->
             PartBody = if
                 PartBodyList == [] ->
                     PartBodyChunkLast;
                 true ->
                     erlang:iolist_to_binary(lists:reverse([PartBodyChunkLast |
                                                            PartBodyList]))
-            end,
-            {HeadersPartNext,
-             ReqN} = case cowboy_req:read_part(Req1,
-                                                        PartHeaderOpts) of
-                {ok, HeadersPartValueNext, Req2} ->
-                    {HeadersPartValueNext, Req2};
-                {done, Req2} ->
-                    {undefined, Req2}
             end,
             % each multipart part becomes a separate service request
             % however, the non-standard HTTP header request data provides
@@ -1122,9 +1124,30 @@ handle_request_multipart_send(PartBodyList, I, Name, Headers0, HeadersPart,
                                           I, Name, Headers0, HeadersPart,
                                           Destination, Self,
                                           PartHeaderOpts, PartBodyOpts,
-                                          MultipartId, ReqN, State)
+                                          MultipartId, ReqN, State);
+        {error, Reason} ->
+            {{cowboy_error, Reason}, Req0, State}
     end.
     
+handle_request_multipart_read(PartHeaderOpts, PartBodyOpts, Req0) ->
+    try cowboy_req:read_part_body(Req0, PartBodyOpts) of
+        {ok, PartBodyChunkLast, Req1} ->
+            try cowboy_req:read_part(Req1, PartHeaderOpts) of
+                {ok, HeadersPartNext, ReqN} ->
+                    {ok, HeadersPartNext, PartBodyChunkLast, ReqN};
+                {done, ReqN} ->
+                    {ok, undefined, PartBodyChunkLast, ReqN}
+            catch
+                exit:ExitReason ->
+                    {error, ExitReason}
+            end;
+        {more, _PartBodyChunk, _ReqN} = Success ->
+            Success
+    catch
+        exit:ExitReason ->
+            {error, ExitReason}
+    end.
+
 handle_request_multipart_receive_results([], _, [Error | _],
                                          Req, State) ->
     {Error, Req, State};
